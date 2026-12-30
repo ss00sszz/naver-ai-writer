@@ -108,8 +108,75 @@ def parse_page(html, url):
     return title, body[:30000]
 
 
+def parse_cafe_article_url(raw_url):
+    """네이버 카페 글 URL에서 (identifier, article_id, use_cafe_id) 추출."""
+    m_id = re.search(r"cafe\.naver\.com/(?:(?:f-e|ca-fe)/(?:web/)?)?cafes/(\d+)/articles/(\d+)", raw_url, re.I)
+    if m_id:
+        return m_id.group(1), m_id.group(2), True
+
+    m_q = re.search(r"cafe\.naver\.com/.*clubid=(\d+).*articleid=(\d+)", raw_url, re.I)
+    if m_q:
+        return m_q.group(1), m_q.group(2), True
+
+    m_slug = re.match(r"^https?://(?:m\.)?cafe\.naver\.com/([a-zA-Z0-9_-]+)/(\d+)", raw_url, re.I)
+    if m_slug:
+        return m_slug.group(1), m_slug.group(2), False
+
+    m_slug_q = re.match(r"^https?://(?:m\.)?cafe\.naver\.com/([a-zA-Z0-9_-]+)\?.*articleid(?:=|%3D)(\d+)", raw_url, re.I)
+    if m_slug_q:
+        return m_slug_q.group(1), m_slug_q.group(2), False
+
+    return None
+
+
+def fetch_cafe_article_api(identifier, article_id, use_cafe_id=False):
+    """네이버 카페 공개 본문 JSON API로 제목·본문 추출. (title, body, err) 반환."""
+    api_url = (
+        f"https://apis.naver.com/cafe-web/cafe-articleapi/v2.1/cafes/{identifier}/articles/{article_id}"
+        f"?useCafeId={'true' if use_cafe_id else 'false'}&requestFrom=A"
+    )
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        ),
+        "Accept": "application/json",
+        "Accept-Language": "ko-KR,ko;q=0.9",
+        "Referer": f"https://m.cafe.naver.com/{identifier}/{article_id}",
+    }
+    res = requests.get(api_url, headers=headers, timeout=16)
+    if res.status_code != 200:
+        return "", "", f"카페 API HTTP {res.status_code}"
+    data = res.json()
+    result = data.get("result") or {}
+    if not result.get("article"):
+        err_msg = (data.get("error") or {}).get("msg") or (data.get("result") or {}).get("errorCode") or "응답에 본문 없음"
+        return "", "", f"카페 API 응답 오류: {err_msg}"
+    article = result["article"]
+    title = clean(str(article.get("subject") or ""))
+    content_html = str(article.get("contentHtml") or "")
+    if not content_html:
+        return title, "", "카페 API 응답에 contentHtml 없음"
+    soup = BeautifulSoup(content_html, "html.parser")
+    body = text_of(soup)
+    if len(body) < 100:
+        return title, body, f"추출된 본문이 너무 짧음 ({len(body)}자)"
+    return title, body[:30000], ""
+
+
 def fetch_article(url):
     url = article_url(url)
+    # 네이버 카페는 모바일/PC HTML이 빈 SPA 껍데기인 경우가 많아 공개 본문 JSON API를 우선 사용
+    cafe_api_err = ""
+    cafe_info = parse_cafe_article_url(url)
+    if cafe_info:
+        identifier, article_id, use_cafe_id = cafe_info
+        try:
+            c_title, c_body, cafe_api_err = fetch_cafe_article_api(identifier, article_id, use_cafe_id=use_cafe_id)
+            if len(c_body) >= 100:
+                return {"url": url, "title": c_title, "body": c_body, "source": "카페 공개 API 추출"}
+        except Exception as ex:
+            cafe_api_err = f"카페 API 예외: {ex}"
     html, final = fetch_html(url)
     result = parse_page(html, final)
     if isinstance(result, dict) and result.get("iframe"):
@@ -117,7 +184,8 @@ def fetch_article(url):
         result = parse_page(html, final)
     title, body = result if isinstance(result, tuple) else ("", "")
     if len(body) < 100:
-        raise ValueError("공개 본문을 자동 추출하지 못했습니다. 로그인·멤버 공개·동적 로딩 제한일 수 있습니다. 아래 '직접 붙여넣기'에 제목과 본문을 입력하세요.")
+        detail = f" (사유: {cafe_api_err})" if cafe_api_err else ""
+        raise ValueError(f"공개 본문을 자동 추출하지 못했습니다{detail}. 로그인·멤버 공개·동적 로딩 제한일 수 있습니다. 아래 '직접 붙여넣기'에 제목과 본문을 입력하세요.")
     return {"url": url, "title": title, "body": body, "source": "URL 자동 추출"}
 
 
